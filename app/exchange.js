@@ -13,15 +13,14 @@ export function getAccounts() {
 
 //sets balance for an account
 export async function setAccountBalance(accountId, balance) {
-  const accountIndex = dataManager.getAccountIndexById(parseInt(accountId));
+  const account = await dataManager.getAccountById(parseInt(accountId));
 
-  if (accountIndex === undefined) {
+  if (!account) {
     throw new Error(`Account ${accountId} not found`);
   }
 
   try {
-    dataManager.updateAccountBalance(accountIndex, balance);
-    const account = dataManager.getAccountById(parseInt(accountId));
+    await dataManager.updateAccountBalance(account.currency, balance);
     return { success: true, account };
   } catch (error) {
     throw new Error(`Failed to update account balance: ${error.message}`);
@@ -46,9 +45,8 @@ export async function setRate(rateRequest) {
     throw new Error('Rate must be positive');
   }
 
-  dataManager.setExchangeRate(baseCurrency, counterCurrency, rate);
-  // Periodic save will handle persistence automatically
-  
+  await dataManager.setExchangeRate(baseCurrency, counterCurrency, rate);
+
   return { success: true, rate, reciprocalRate: Number((1 / rate).toFixed(5)) };
 }
 
@@ -62,7 +60,7 @@ export async function exchange(exchangeRequest) {
     baseAmount,
   } = exchangeRequest;
 
-  const exchangeRate = dataManager.getExchangeRate(baseCurrency, counterCurrency);
+  const exchangeRate = await dataManager.getExchangeRate(baseCurrency, counterCurrency);
   if (!exchangeRate) {
     throw new Error(`Exchange rate not found for ${baseCurrency}/${counterCurrency}`);
   }
@@ -70,19 +68,16 @@ export async function exchange(exchangeRequest) {
   //compute the requested (counter) amount
   const counterAmount = baseAmount * exchangeRate;
 
-  const baseAccountIndex = dataManager.getAccountIndexByCurrency(baseCurrency);
-  const counterAccountIndex = dataManager.getAccountIndexByCurrency(counterCurrency);
+  const baseAccount = await dataManager.getAccountByCurrency(baseCurrency);
+  const counterAccount = await dataManager.getAccountByCurrency(counterCurrency);
 
-  if (baseAccountIndex === undefined) {
+  if (!baseAccount) {
     throw new Error(`Base currency account not found for ${baseCurrency}`);
   }
 
-  if (counterAccountIndex === undefined) {
+  if (!counterAccount) {
     throw new Error(`Counter currency account not found for ${counterCurrency}`);
   }
-
-  const baseAccount = dataManager.getAccountByCurrency(baseCurrency);
-  const counterAccount = dataManager.getAccountByCurrency(counterCurrency);
 
   //construct the result object with defaults
   const exchangeResult = {
@@ -95,33 +90,41 @@ export async function exchange(exchangeRequest) {
     obs: null,
   };
 
-  //check if we have funds on the counter currency account
-  if (counterAccount.balance >= counterAmount) {
-    //try to transfer from clients' base account
-    if (await transfer(clientBaseAccountId, baseAccount.id, baseAmount)) {
-      //try to transfer to clients' counter account
-      if (await transfer(counterAccount.id, clientCounterAccountId, counterAmount)) {
-        //all good, BOTH transfers succeeded - now update balances atomically
-        baseAccount.balance += baseAmount;
-        counterAccount.balance -= counterAmount;
+  //try to transfer from clients' base account (transfer service handles client balance checks)
+  if (await transfer(clientBaseAccountId, baseAccount.id, baseAmount)) {
+    //try to transfer to clients' counter account (transfer service handles client balance checks)
+    if (await transfer(counterAccount.id, clientCounterAccountId, counterAmount)) {
+      //BOTH transfers succeeded - now atomically update our internal balances in Redis
+      //This atomic operation checks balance AND updates in a single Redis transaction (safe for horizontal scaling)
+      const updateResult = await dataManager.atomicExchangeBalanceUpdate(
+        counterCurrency,
+        baseCurrency,
+        counterAmount,
+        baseAmount
+      );
+
+      if (updateResult === 1) {
 
         exchangeResult.ok = true;
         exchangeResult.counterAmount = counterAmount;
       } else {
-        //could not transfer to clients' counter account, return base amount to client
+        //Insufficient balance (another concurrent request consumed it)
+        //Rollback both transfers in reverse order
+        await transfer(clientCounterAccountId, counterAccount.id, counterAmount);
         await transfer(baseAccount.id, clientBaseAccountId, baseAmount);
-        exchangeResult.obs = "Could not transfer to clients' account";
+        exchangeResult.obs = "Not enough funds on counter currency account (concurrent update)";
       }
     } else {
-      //could not withdraw from clients' account
-      exchangeResult.obs = "Could not withdraw from clients' account";
+      //could not transfer to clients' counter account, return base amount to client
+      await transfer(baseAccount.id, clientBaseAccountId, baseAmount);
+      exchangeResult.obs = "Could not transfer to clients' account";
     }
   } else {
-    //not enough funds on internal counter account
-    exchangeResult.obs = "Not enough funds on counter currency account";
+    //could not withdraw from clients' account
+    exchangeResult.obs = "Could not withdraw from clients' account";
   }
 
-  //log the transaction - periodic save will handle persistence
+  //log the transaction - Redis handles persistence
   await dataManager.addLogEntryAndSave(exchangeResult);
 
   return exchangeResult;
