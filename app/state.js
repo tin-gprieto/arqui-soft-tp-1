@@ -1,6 +1,7 @@
 import { fileURLToPath } from "url";
 import path from "path";
 import fs from "fs/promises";
+import Redis from "redis";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -11,33 +12,61 @@ const LOG = "./state/log.json";
 
 class DataManager {
   constructor() {
-    this.accounts = new Map();        // id -> Account
-    this.accountsByCurrency = new Map(); // currency -> Account
-    this.accountsArray = [];         // For API responses and persistence
-    this.rates = {};                  // Same structure as source JSON
-    this.log = [];
     this.initialized = false;
-    this.accountsTimer = null;
-    this.ratesTimer = null;
-    this.logTimer = null;
+    this.redisClient = null;
+    
+    // Only State: In-memory caches for static ID:CURRENCY mappings (loaded at init, never change)
+    this.idToCurrencyCache = new Map(); // ID -> currency
+    this.currencyToIdCache = new Map(); // Currency -> ID
+    this.currencyExistsCache = new Set(); // Set of valid Currencies
   }
 
-  // Initialization
+  // Initialization using Redis
   async init() {
     if (this.initialized) return;
-    
+
     try {
+      // Connect to Redis
+      this.redisClient = Redis.createClient({
+        url: process.env.REDIS_URL || 'redis://localhost:6379'
+      });
+      await this.redisClient.connect();
+
       const accounts = await this._loadData(ACCOUNTS);
       const rates = await this._loadData(RATES);
       const log = await this._loadData(LOG);
 
-      this._indexAccounts(accounts);
-      this._indexRates(rates);
-      this._indexLog(log);
+      // Store accounts as Hash: currency -> balance (only dynamic data in Redis)
+      // ID:CURRENCY mappings are static and cached in memory only
+      for (const account of accounts) {
+        await this.redisClient.hSet('accounts', account.currency, account.balance.toString());
+        await this.redisClient.hSet('account:id:currency', account.id.toString(), account.currency);
+        await this.redisClient.hSet('account:currency:id', account.currency, account.id.toString());
+        
+        // Populate in-memory caches for fast lookups (static mappings, never change)
+        // No need to store in Redis since source of truth is accounts.json
+        this.idToCurrencyCache.set(account.id.toString(), account.currency);
+        this.currencyToIdCache.set(account.currency, account.id.toString());
+        this.currencyExistsCache.add(account.currency);
+      }
+
+      // Store rates as Hash: "BASE:COUNTER" -> rate
+      for (const [baseCurrency, counterRates] of Object.entries(rates)) {
+        for (const [counterCurrency, rate] of Object.entries(counterRates)) {
+          await this.redisClient.hSet('rates',
+            `${baseCurrency}:${counterCurrency}`,
+            rate.toString()
+          );
+        }
+      }
+
+      // Store log as List (newest entries will be pushed to the left)
+      for (const entry of log.reverse()) {
+        await this.redisClient.lPush('log', JSON.stringify(entry));
+      }
 
       this.initialized = true;
-      this._startPeriodicSaving();
-      console.log('DataManager initialized successfully');
+      console.log('DataManager initialized successfully with Redis');
     } catch (error) {
       console.error('Failed to initialize DataManager:', error);
       throw error;
@@ -59,113 +88,148 @@ class DataManager {
     }
   }
 
-  _indexAccounts(accounts) {
-    if (Array.isArray(accounts)) {
-      this.accountsArray = [...accounts];
-      accounts.forEach((account, index) => {
-        this.accounts.set(account.id, index);
-        this.accountsByCurrency.set(account.currency, index);
-      });
-    }
-  }
-
-  _indexRates(rates) {
-    if (rates && typeof rates === 'object') {
-      // Store rates in the same structure as source
-      this.rates = rates;
-    }
-  }
-
-  _indexLog(log) {
-    if (Array.isArray(log)) {
-      this.log = [...log];
-    }
-  }
-
-  // Periodic saving methods (original approach)
-  _startPeriodicSaving() {
-    // Schedule saves like the original implementation
-    this.accountsTimer = setInterval(async () => {
-      await this._saveImmediately(this.accountsArray, './state/accounts.json');
-    }, 1000); // 1 second for accounts
-
-    this.ratesTimer = setInterval(async () => {
-      await this._saveImmediately(this.rates, './state/rates.json');
-    }, 5000); // 5 seconds for rates
-
-    this.logTimer = setInterval(async () => {
-      await this._saveImmediately(this.log, './state/log.json');
-    }, 1000); // 1 second for log
-  }
-
-
-  async _saveImmediately(data, filePath) {
-    const fullPath = path.join(process.cwd(), filePath);
-    const tempFile = `${fullPath}.tmp`;
-    
-    try {
-      await fs.writeFile(tempFile, JSON.stringify(data, null, 2));
-      await fs.rename(tempFile, fullPath);
-    } catch (error) {
-      try {
-        await fs.unlink(tempFile);
-      } catch (cleanupError) {
-        // Ignore cleanup errors
-      }
-      throw error;
-    }
-  }
 
   // Public API - Data Access
-  getAccounts() {
-    return [...this.accountsArray];
+  async getAccounts() {
+    // Get all accounts from hash (O(N) but non-blocking, unlike keys())
+    const accountsHash = await this.redisClient.hGetAll('accounts');
+    const accounts = [];
+
+    // Build accounts array using in-memory cache for ID lookups (faster than Redis)
+    for (const [currency, balance] of Object.entries(accountsHash)) {
+      let id = this.currencyToIdCache.get(currency);
+      // Fallback to Redis if in-memory cache is not available (shouldn't happen in normal operation)
+      if (!id) {
+        id = await this.redisClient.hGet('account:currency:id', currency);
+      }
+      accounts.push({
+        id: id ? parseInt(id) : undefined,
+        currency,
+        balance: parseFloat(balance)
+      });
+    }
+
+    return accounts;
   }
 
-  getRates() {
-    return this.rates;
+  async getRates() {
+    const ratesHash = await this.redisClient.hGetAll('rates');
+    const rates = {};
+
+    // Reconstruct nested object structure from "BASE:COUNTER" -> rate
+    for (const [key, value] of Object.entries(ratesHash)) {
+      const [baseCurrency, counterCurrency] = key.split(':');
+      if (!rates[baseCurrency]) {
+        rates[baseCurrency] = {};
+      }
+      rates[baseCurrency][counterCurrency] = parseFloat(value);
+    }
+
+    return rates;
   }
 
-  getLog() {
-    return [...this.log];
+  async getLog() {
+    const logList = await this.redisClient.lRange('log', 0, -1);
+    return logList.map(entry => JSON.parse(entry));
   }
 
-  getAccountById(id) {
-    const index = this.accounts.get(parseInt(id));
-    return index !== undefined ? this.accountsArray[index] : undefined;
+  async getAccountById(id) {
+    // Use in-memory cache for ID -> currency lookup (faster than Redis)
+    const currency = this.idToCurrencyCache.get(id.toString());
+    if (!currency) return undefined;
+
+    const balance = await this.redisClient.hGet('accounts', currency);
+    return balance ? { id: parseInt(id), currency, balance: parseFloat(balance) } : undefined;
   }
 
-  getAccountByCurrency(currency) {
-    const index = this.accountsByCurrency.get(currency);
-    return index !== undefined ? this.accountsArray[index] : undefined;
+  async getAccountByCurrency(currency) {
+    const balance = await this.redisClient.hGet('accounts', currency);
+    if (!balance) return undefined;
+
+    // Get ID from in-memory cache (O(1) lookup, faster than Redis)
+    const id = this.currencyToIdCache.get(currency);
+    return id ? { id: parseInt(id), currency, balance: parseFloat(balance) } : undefined;
   }
 
-  getAccountIndexByCurrency(currency) {
-    return this.accountsByCurrency.get(currency);
+  async getExchangeRate(baseCurrency, counterCurrency) {
+    const rate = await this.redisClient.hGet('rates', `${baseCurrency}:${counterCurrency}`);
+    return rate ? parseFloat(rate) : undefined;
   }
 
-  getAccountIndexById(id) {
-    return this.accounts.get(parseInt(id));
+  async getAccountBalance(currency) {
+    const balance = await this.redisClient.hGet('accounts', currency);
+    return balance ? parseFloat(balance) : undefined;
   }
 
-  getExchangeRate(baseCurrency, counterCurrency) {
-    return this.rates[baseCurrency]?.[counterCurrency];
+  // Atomic balance update for exchange operations (safe for horizontal scaling)
+  // Returns: 1 if successful, 0 if insufficient balance, throws on error
+  async atomicExchangeBalanceUpdate(counterCurrency, baseCurrency, counterAmount, baseAmount) {
+    // Lua script for atomic check-and-update of both balances
+    const luaScript = `
+      local counterBalance = tonumber(redis.call('HGET', 'accounts', KEYS[1]))
+      local baseBalance = tonumber(redis.call('HGET', 'accounts', KEYS[2]))
+
+      if counterBalance == nil or baseBalance == nil then
+        return -1
+      end
+
+      local counterAmount = tonumber(ARGV[1])
+      local baseAmount = tonumber(ARGV[2])
+
+      if counterBalance >= counterAmount then
+        redis.call('HSET', 'accounts', KEYS[1], tostring(counterBalance - counterAmount))
+        redis.call('HSET', 'accounts', KEYS[2], tostring(baseBalance + baseAmount))
+        return 1
+      else
+        return 0
+      end
+    `;
+
+    const result = await this.redisClient.eval(luaScript, {
+      keys: [counterCurrency, baseCurrency],
+      arguments: [counterAmount.toString(), baseAmount.toString()]
+    });
+
+    if (result === -1) {
+      throw new Error('Account not found during atomic update');
+    }
+
+    return result;
   }
 
   // Public API - Data Modification
-  updateAccount(account) {
-    const existingIndex = this.accounts.get(account.id);
+  async updateAccount(account) {
+    // Use in-memory cache for lookup (faster than Redis)
+    const currency = this.idToCurrencyCache.get(account.id.toString());
 
-    if (existingIndex === undefined) {
+    if (!currency) {
       throw new Error(`Account ${account.id} not found`);
     }
 
-    this.accountsArray[existingIndex] = account;
-    this.accountsByCurrency.set(account.currency, existingIndex);
+    // Update balance in hash
+    await this.redisClient.hSet('accounts', account.currency, account.balance.toString());
+
+    // If currency changed, update the cache
+    // Note: This should rarely/never happen since ID:CURRENCY mappings are static
+    // No need to update Redis - mappings are only stored in memory cache
+    if (currency !== account.currency) {
+      // Remove old currency entry if it exists
+      if (await this.redisClient.hExists('accounts', currency)) {
+        await this.redisClient.hDel('accounts', currency);
+      }
+      
+      // Update in-memory caches only (source of truth is accounts.json, not Redis)
+      this.idToCurrencyCache.set(account.id.toString(), account.currency);
+      this.currencyToIdCache.delete(currency);
+      this.currencyToIdCache.set(account.currency, account.id.toString());
+      this.currencyExistsCache.delete(currency);
+      this.currencyExistsCache.add(account.currency);
+    }
   }
 
-  updateAccountBalance(index, newBalance) {
-    if (index === undefined || index < 0 || index >= this.accountsArray.length) {
-      throw new Error(`Invalid account index: ${index}`);
+  async updateAccountBalance(currency, newBalance) {
+    if (!currency) {
+      throw new Error(`Invalid currency: ${currency}`);
     }
 
     if (typeof newBalance !== 'number' || isNaN(newBalance)) {
@@ -176,29 +240,21 @@ class DataManager {
       throw new Error('Balance cannot be negative');
     }
 
-    this.accountsArray[index].balance = newBalance;
+    await this.redisClient.hSet('accounts', currency, newBalance.toString());
   }
 
-  setExchangeRate(baseCurrency, counterCurrency, rate) {
-    // Initialize base currency object if it doesn't exist
-    if (!this.rates[baseCurrency]) {
-      this.rates[baseCurrency] = {};
-    }
-    if (!this.rates[counterCurrency]) {
-      this.rates[counterCurrency] = {};
-    }
-    
+  async setExchangeRate(baseCurrency, counterCurrency, rate) {
     // Set the rate and its reciprocal
-    this.rates[baseCurrency][counterCurrency] = rate;
-    this.rates[counterCurrency][baseCurrency] = Number((1 / rate).toFixed(5));
+    await this.redisClient.hSet('rates', `${baseCurrency}:${counterCurrency}`, rate.toString());
+    await this.redisClient.hSet('rates', `${counterCurrency}:${baseCurrency}`, (1 / rate).toFixed(5));
   }
 
 
   async addLogEntryAndSave(logEntry) {
     try {
-      // Add to log array - periodic save will handle persistence
-      this.log.push(logEntry);
-      
+      // Add to log list (push to front for newest first)
+      await this.redisClient.lPush('log', JSON.stringify(logEntry));
+
       console.log(`Log entry added: ${logEntry.id}`);
       return logEntry;
     } catch (error) {
@@ -207,26 +263,26 @@ class DataManager {
     }
   }
 
-  // Public API - Persistence
+  // Public API - Persistence (no-op now that Redis handles it)
   async saveAccountsAndRates() {
-    // Periodic saves will handle persistence automatically
-    // No immediate action needed
+    // Redis handles persistence automatically
   }
-
-
-
 
   // Public API - Status
   isInitialized() {
     return this.initialized;
   }
 
-  getStatus() {
+  async getStatus() {
+    const accountsCount = await this.redisClient.hLen('accounts');
+    const ratesCount = await this.redisClient.hLen('rates');
+    const logsCount = await this.redisClient.lLen('log');
+
     return {
       initialized: this.initialized,
-      accountsCount: this.accounts.size,
-      ratesCount: this.rates.size,
-      logsCount: this.log.length
+      accountsCount: accountsCount,
+      ratesCount: ratesCount,
+      logsCount: logsCount
     };
   }
 }
