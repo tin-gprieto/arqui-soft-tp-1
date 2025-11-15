@@ -19,8 +19,8 @@ app.use(express.json());
 
 // ACCOUNT endpoints
 
-app.get("/accounts", (req, res) => {
-  res.json(getAccounts());
+app.get("/accounts", async (req, res) => {
+  res.json(await getAccounts());
 });
 
 app.put("/accounts/:id/balance", async (req, res) => {
@@ -40,8 +40,11 @@ app.put("/accounts/:id/balance", async (req, res) => {
   }
 
   try {
-    await setAccountBalance(accountId, balance);
-    res.json(getAccounts());
+    const {success, account} = await setAccountBalance(accountId, balance);
+    if (!success) {
+      return res.status(500).json({ error: "Failed to update account balance" });
+    }
+    res.json(account);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -49,8 +52,8 @@ app.put("/accounts/:id/balance", async (req, res) => {
 
 // RATE endpoints
 
-app.get("/rates", (req, res) => {
-  res.json(getRates());
+app.get("/rates", async (req, res) => {
+  res.json(await getRates());
 });
 
 app.put("/rates", async (req, res) => {
@@ -79,8 +82,8 @@ app.put("/rates", async (req, res) => {
 
 // LOG endpoint
 
-app.get("/log", (req, res) => {
-  res.json(getLog());
+app.get("/log", async (req, res) => {
+  res.json(await getLog());
 });
 
 // EXCHANGE endpoint
@@ -116,7 +119,13 @@ app.post("/exchange", async (req, res) => {
     return res.status(400).json({ error: "Base amount must be a valid number" });
   }
 
-  const exchangeRequest = { ...req.body };
+  const exchangeRequest = { 
+    baseCurrency,
+    counterCurrency,
+    baseAccountId,
+    counterAccountId,
+    baseAmount 
+  };
   const exchangeResult = await exchange(exchangeRequest);
 
   if (exchangeResult.ok) {
