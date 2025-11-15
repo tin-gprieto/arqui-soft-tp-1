@@ -1,6 +1,20 @@
 services:
     api:
       build: ./app
+      environment:
+        - REDIS_URL=redis://redis:6379
+      depends_on:
+        - redis
+      links:
+        - redis
+
+    redis:
+        image: redis:7.4-alpine
+        ports:
+            - "6380:6379"
+        volumes:
+            - redis_data:/data
+        command: redis-server --appendonly yes
 
     nginx:
         image: nginx:1.27.4
@@ -44,4 +58,6 @@ services:
 
 volumes:
     grafana_config:
+        driver: local
+    redis_data:
         driver: local
